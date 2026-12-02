@@ -36,6 +36,14 @@ from xllm.python.dit.parallel import (
 )
 
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
+_TP_TOKEN_SHARD_ROWS = (18880, 31616)
+
+
+@dataclass(frozen=True)
+class _TPTokenSharding:
+    rank: int
+    get_comm_name: Callable[[], str]
+    gather_tokens: Callable[[torch.Tensor], torch.Tensor]
 
 
 def _fused_tp_matmul(
@@ -116,6 +124,7 @@ def _dense_attention(
     laser: _LaserAttention | None = None,
     *,
     fuse_qk: bool = False,
+    reduce_scatter_comm: str | None = None,
 ) -> torch.Tensor:
     query = attn.to_q(states).unflatten(-1, (-1, attn.head_dim))
     key = attn.to_k(states).unflatten(-1, (-1, attn.head_dim))
@@ -168,7 +177,12 @@ def _dense_attention(
         attended = attended.unsqueeze(0)
     if sp is not None:
         attended = sp.exchange(attended, False)
-    return attn.to_out[0](attended.flatten(-2))
+    attended = attended.flatten(-2)
+    projection = attn.to_out[0]
+    if reduce_scatter_comm is None:
+        return projection(attended)
+    shard = torch.ops.npu.npu_mm_reduce_scatter_base(attended[0], projection.weight.t(), reduce_scatter_comm, 2)
+    return shard.unsqueeze(0)
 
 
 def _forward_block(
@@ -182,6 +196,7 @@ def _forward_block(
     live_rows: int,
     laser: _LaserAttention | None,
     adaln_params: tuple[torch.Tensor, ...] | None = None,
+    token_sharding: _TPTokenSharding | None = None,
 ) -> torch.Tensor:
     if adaln_params is None:
         adaln_params = block.adaln_proj(temb)
@@ -200,6 +215,42 @@ def _forward_block(
         hidden, attn_input = indexed_adaln(
             hidden, modulation_indices, shift_attn, scale_attn, block.norm1.weight, block.norm1.eps
         )
+        activation, dropout, projection = block.ff.net
+        if (
+            token_sharding is not None
+            and hidden.size(1) in _TP_TOKEN_SHARD_ROWS
+            and block.attn.to_out[0].bias is None
+            and activation.proj.bias is None
+            and projection.bias is None
+            and block.attn.to_out[0].weight.shape == (5376, 3584)
+            and activation.proj.weight.shape == (14336, 5376)
+            and projection.weight.shape == (5376, 7168)
+        ):
+            comm_name = token_sharding.get_comm_name()
+            attended = _dense_attention(
+                block.attn, attn_input, rotary, sp, live_rows, laser, fuse_qk=True, reduce_scatter_comm=comm_name
+            )
+            local_rows = attended.size(1)
+            start = token_sharding.rank * local_rows
+            local_indices = modulation_indices.narrow(0, start, local_rows)
+            hidden, ff_input = indexed_adaln(
+                hidden.narrow(1, start, local_rows),
+                local_indices,
+                shift_ff,
+                scale_ff,
+                block.norm2.weight,
+                block.norm2.eps,
+                gate=gate_attn,
+                branch=attended,
+            )
+            ff_up, _ = torch.ops.npu.npu_all_gather_base_mm(
+                ff_input[0], activation.proj.weight.t(), comm_name, 2, gather_output=False
+            )
+            activated = dropout(swiglu(ff_up.unsqueeze(0)))[0]
+            ff_shard = torch.ops.npu.npu_mm_reduce_scatter_base(activated, projection.weight.t(), comm_name, 2)
+            hidden = indexed_gated_residual(hidden, local_indices, gate_ff, ff_shard.unsqueeze(0))
+            # Cache-DiT consumes complete SP-local activations at the block boundary.
+            return token_sharding.gather_tokens(hidden[0]).unsqueeze(0)
         attended = _dense_attention(block.attn, attn_input, rotary, sp, live_rows, laser, fuse_qk=True)
         hidden, ff_input = indexed_adaln(
             hidden,
@@ -211,7 +262,6 @@ def _forward_block(
             gate=gate_attn,
             branch=attended,
         )
-        activation, dropout, projection = block.ff.net
         activated = swiglu(activation.proj(ff_input))
         ff_output = projection(dropout(activated))
         return indexed_gated_residual(hidden, modulation_indices, gate_ff, ff_output)
@@ -279,12 +329,15 @@ class MiniMaxH3Denoiser(nn.Module):
             raise ValueError("MiniMax-H3 checkpoint dimensions are incompatible with the T2VA topology")
 
         attention_matmul = ffn_matmul = None
+        self.token_sharding: _TPTokenSharding | None = None
         if tp_collectives is not None:
             comm_name, gather_tokens = tp_collectives
             # Resolve the name on first use, after normal TP operations have initialized HCCL.
             get_comm_name = cache(comm_name)
             attention_matmul = partial(_fused_tp_matmul, get_comm_name=get_comm_name)
             ffn_matmul = partial(_fused_tp_matmul, get_comm_name=get_comm_name, gather_tokens=gather_tokens)
+            if sp.size == 2 and hasattr(torch.ops.npu, "npu_all_gather_base_mm"):
+                self.token_sharding = _TPTokenSharding(tp.rank, get_comm_name, gather_tokens)
         for index, block in enumerate([*model.transformer_blocks, *model.token_refiner.refiner_blocks]):
             is_transformer_block = index < len(model.transformer_blocks)
             attn = block.attn
@@ -393,6 +446,7 @@ class MiniMaxH3Denoiser(nn.Module):
                     sp=self._sp,
                     laser=self._laser,
                     adaln_params=adaln_params[index] if adaln_params is not None else None,
+                    token_sharding=self.token_sharding,
                     **block_kwargs,
                 )
 

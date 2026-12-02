@@ -364,7 +364,10 @@ class MiniMaxH3Pipeline:
                     self._tp.size * self._sp.size,
                 )
                 self._cache_stack = MiniMaxH3CacheStack(
-                    self._denoiser.model.transformer_blocks, self._sp, self._denoiser._laser
+                    self._denoiser.model.transformer_blocks,
+                    self._sp,
+                    self._denoiser._laser,
+                    self._denoiser.token_sharding,
                 )
             self._cache_runtime.begin_request(self._cache_stack, cache_parameters, len(step_layouts))
             self._denoiser.cache_stack = self._cache_stack

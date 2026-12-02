@@ -16,16 +16,23 @@ from collections.abc import Callable
 import torch
 from torch import nn
 
-from xllm.python.dit.models.transformers.minimax_h3 import _forward_block, _LaserAttention
+from xllm.python.dit.models.transformers.minimax_h3 import _forward_block, _LaserAttention, _TPTokenSharding
 from xllm.python.dit.parallel import SequenceParallel
 
 
 class MiniMaxH3CacheBlock(nn.Module):
-    def __init__(self, block: nn.Module, sp: SequenceParallel, laser: _LaserAttention | None) -> None:
+    def __init__(
+        self,
+        block: nn.Module,
+        sp: SequenceParallel,
+        laser: _LaserAttention | None,
+        token_sharding: _TPTokenSharding | None,
+    ) -> None:
         super().__init__()
         self.block = block
         self._sp = sp
         self._laser = laser
+        self._token_sharding = token_sharding
 
     def forward(
         self,
@@ -45,13 +52,20 @@ class MiniMaxH3CacheBlock(nn.Module):
             live_rows=live_rows,
             sp=self._sp,
             laser=self._laser,
+            token_sharding=self._token_sharding,
         )
 
 
 class MiniMaxH3CacheStack(nn.Module):
-    def __init__(self, blocks: nn.ModuleList, sp: SequenceParallel, laser: _LaserAttention | None) -> None:
+    def __init__(
+        self,
+        blocks: nn.ModuleList,
+        sp: SequenceParallel,
+        laser: _LaserAttention | None,
+        token_sharding: _TPTokenSharding | None = None,
+    ) -> None:
         super().__init__()
-        self.blocks = nn.ModuleList(MiniMaxH3CacheBlock(block, sp, laser) for block in blocks)
+        self.blocks = nn.ModuleList(MiniMaxH3CacheBlock(block, sp, laser, token_sharding) for block in blocks)
 
     def forward(self, hidden_states: torch.Tensor, **kwargs: object) -> torch.Tensor:
         for block in self.blocks:
