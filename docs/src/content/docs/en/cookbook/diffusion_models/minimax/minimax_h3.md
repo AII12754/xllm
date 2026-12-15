@@ -4,11 +4,11 @@ sidebar:
   order: 1
 ---
 
-This guide serves MiniMax-H3 on Ascend NPUs with xLLM and generates video with
-audio through `/v1/video/generation`. BF16 inference is validated with four
-NPUs using TP2/SP2 and eight NPUs using TP2/SP4. The `fl2va` pipeline performs
-text-to-video-and-audio (T2VA) when no image conditions are supplied. See
-[Ref2VA RainFusion](#ref2va-rainfusion) for the Python Ref2VA path.
+Use the Python pipeline on four or eight Ascend 910B2 NPUs to generate a
+1344×768 video with stereo audio. The example sends precomputed text features
+to `/v1/video/generation`. The `fl2va` service runs T2VA without images and
+FL2VA with a first frame or a pair of keyframes. For reference media use
+[Ref2VA RainFusion](#ref2va-rainfusion).
 
 ## Environment
 
@@ -67,151 +67,56 @@ from another model, or mismatched tags are not valid substitutes.
 
 ## Start the service
 
-Start the installed xLLM server on four available NPUs:
+Choose one layout. Start with TP4/SP1 on four NPUs or TP2/SP4 on eight.
+To compare layouts, keep the checkpoint, prompt features, seed, cache policy
+and video dimensions fixed. Set the visible devices to the NPUs assigned to you.
+
+| NPUs | TP | SP | VAE |
+| ---: | ---: | ---: | ---: |
+| 4 | 4 | 1 | 4 |
+| 4 | 2 | 2 | 4 |
+| 8 | 2 | 4 | 8 |
+| 8 | 8 | 1 | 8 |
+| 8 | 4 | 2 | 8 |
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-export MODEL_PATH=/path/to/MiniMax-H3
+WORLD=4
+TP=4
+```
+
+For eight NPUs, replace the three settings above with
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+WORLD=8
+TP=2
+```
+
+Start the service in the same shell with the checkpoint path set earlier.
+
+```bash
 export OMP_NUM_THREADS=8
 export HCCL_BUFFSIZE=256
 
 xllm serve \
-  --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
-  --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
-  --text_encoder_tp_size=1 --dit_h3_task_type=fl2va \
-  --dit_laser_attention_enabled=false --dit_sparse_attention_enabled=false \
+  --nnodes="$WORLD" --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
+  --model_impl=python --dit_h3_task_type=fl2va \
+  --tp_size="$TP" --sp_size="$((WORLD / TP))" --vae_size="$WORLD" \
+  --cfg_size=1 --dp_size=1 --text_encoder_tp_size="$WORLD" \
+  --max_requests_per_batch=1 --enable_graph=false --enable_rolling_load=false \
+  --enable_shm=true --input_shm_size=16 --output_shm_size=640 \
+  --dit_laser_attention_enabled=true --dit_sparse_attention_enabled=false \
+  --dit_minimax_h3_video_vae_fp16=false --enable_cache_dit=true \
   --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000 \
   --max_body_size=2147483648 --logtostderr=true
 ```
 
-For eight NPUs, set `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7` and change the
-following arguments:
-
-| Layout | `--nnodes` | `--tp_size` | `--sp_size` | `--vae_size` |
-| --- | --- | --- | --- | --- |
-| Four NPUs | `4` | `2` | `2` | `4` |
-| Eight NPUs | `8` | `2` | `4` | `8` |
-
-`--vae_size` sets the VAE process group size independently of TP/SP and does
-not contribute to the `TP * SP * CFG * DP` product. It must be positive and
-divide `--nnodes`. The layouts above distribute spatial video tiles across
-all NPUs for decoding, then gather and stitch the results. This setting does
-not parallelize audio VAE decoding. This example uses FP32 video decoding. Each
-participating NPU loads the complete video VAE weights and
-holds the gathered tiles; allow device memory for these weights and decode
-intermediates before enabling this configuration.
-
-Set `--vae_size=1` for local VAE decoding without changing TP/SP. When spatial
-tiling is unnecessary or there are fewer tiles than VAE ranks, each
-participating rank uses local decoding, so increasing `--vae_size` does not
-provide tile parallelism for those inputs.
-
-`--max_body_size` allows for internal transfer of generated tensors; do not size
-it based on the compressed MP4. The standard checkpoint has 56 attention heads,
-96 video patch channels, and 32 audio channels. Parallel layouts must satisfy
-`heads % (TP * SP) == 0`, `video_patch_dim % TP == 0`, and
-`audio_in_channels % TP == 0`.
-
-For Python Ref2VA on Ascend 910B2, use the four-NPU command above with
-`--model_impl=python --dit_h3_task_type=ref2va` and TP2/SP2/VAE4.
-Keep Laser, sparse attention and VAE decoder partitioning disabled. Leave
-RainFusion off for dense attention or follow [Ref2VA RainFusion](#ref2va-rainfusion)
-to enable it.
-
-## Offline W8A8 weights
-
-The Python MiniMax-H3 implementation on Ascend can load INT8 DiT weights with
-FP32 per-output-channel scales. Export the Diffusers checkpoint from the
-repository root with CPU PyTorch and safetensors:
-
-```bash
-python tools/quantize_minimax_h3.py \
-  --input-dir /path/to/MiniMax-H3 \
-  --output-dir /path/to/MiniMax-H3-W8A8 \
-  --component transformer
-```
-
-Use `--component transformer_ref` for Ref2VA, or pass both component options
-to export both transformers. The output links to the original model's
-unconverted component directories. Keep the original directory available
-while serving the exported checkpoint.
-
-Use the service command above with `--model_impl=python`,
-`--model=/path/to/MiniMax-H3-W8A8`, and the same task and parallel layout.
-The loader selects offline W8A8 from the selected transformer's
-`quant_model_description.json`. Set `--dit_online_quantization=none` when
-using an offline checkpoint. Activations are quantized per token at inference
-time and the W8A8 projections return BF16.
-
-## Laser Attention
-
-To enable Laser on Ascend NPUs, change the service argument above to
-`--dit_laser_attention_enabled=true`. The default is `false`. Keep the same
-checkpoint, text conditioning, request fields and parallel layout described
-in this recipe; enabling Laser does not run the text encoder.
-
-For the Python pipeline, set
-`--model_impl=python --dit_laser_attention_enabled=true`.
-FL2VA accepts TP/SP decompositions on four or eight NPUs with
-`TP * SP = --nnodes`, CFG1, DP1, and `--vae_size=--nnodes`. Checkpoint dimensions
-must satisfy the divisibility requirements above. The worker loads Laser
-Attention from the matching xllm-kernel package.
-
-| NPUs | `--tp_size` | `--sp_size` | `--vae_size` |
-| --- | --- | --- | --- |
-| Four | `2` | `2` | `4` |
-| Four | `4` | `1` | `4` |
-| Eight | `2` | `4` | `8` |
-| Eight | `4` | `2` | `8` |
-| Eight | `8` | `1` | `8` |
-
-For the four-NPU Python eager layout on Ascend 910B, set
-`--tp_size=4 --sp_size=1 --vae_size=4` and export `HCCL_DETERMINISTIC=true`
-before starting the workers. With the standard MiniMax-H3 checkpoint and
-Triton-Ascend and the TorchNPU fused collectives available, xLLM distributes
-the feed-forward work by token when the padded sequence has 8,192 to 65,536
-rows. xLLM handles padding internally. Video VAE decoding defaults to FP32.
-To use FP16 video decoding, set `--dit_minimax_h3_video_vae_fp16=true` and
-keep `--dit_minimax_h3_vae_decoder_partition=false`.
-
-TP1 keeps the full Transformer on each NPU. Its standard BF16 weights alone
-occupy about 61.7 GiB; allow additional HBM for the VAE and activations.
-
-H3 selects Laser for self-attention with at least 2,048 live tokens and a
-head dimension no greater than 128. Short sequences use the existing dense
-attention operator. H3 excludes sequence-parallel padding from attention;
-Laser handles its own sequence and head-dimension alignment. No additional
-input padding or input-range scaling is required from the user.
-
-This option provides dense, non-causal attention. It does not add support for
-external attention masks, dropout or grouped-query attention. The model and
-request limitations below still apply.
-
-### MindIE-SD backend
-
-Images built from this repository's A2/A3 Dockerfiles include MindIE-SD 3.3.1.
-The Python pipeline uses MindIE-SD by default when Laser is enabled; no backend
-environment override is needed.
-
-The Python launcher and offline API import the SDK before NPU initialization, so
-CANN can register its custom operators.
-If your application initializes NPUs itself, import `mindiesd` before calling
-`torch.npu.set_device` or `torch.npu.init`.
-
-The backend protects the SDK's FP16 workspace range internally. Keep the
-original model inputs and attention scale.
-
-Keep `--model_impl=python --dit_laser_attention_enabled=true`. This selects
-MindIE-SD's manual Laser implementation in BNSD layout independently of
-`MINDIE_SD_FA_TYPE`; the SDK owns short-sequence and platform dispatch.
-The original Ascend-C backend remains available. To select it, set
-`XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=ascendc` before launching xLLM or importing
-its native extension. Execution errors propagate.
-
-The MindIE-SD 3.3.1 Laser path on 910B converts V to FP16 and returns attention
-in the query dtype. Its intermediate precision differs from the original
-Ascend-C backend. Output-head and video VAE precision are separate settings; retain
-`--dit_minimax_h3_video_vae_fp16=false` for FP32 video VAE decoding.
+Wait for `curl -fsS http://127.0.0.1:8000/health` to succeed in a second
+terminal. The Python service uses resident weights and distributes video VAE
+tiles across all ranks. Audio decoding runs on the driver. Size shared memory
+for uncompressed output on every rank. For a full-compute reference set
+`parameters.enable_cache_dit` to `false` in the request.
 
 ## Generate video and audio
 
@@ -223,6 +128,7 @@ standard library.
 python - <<'PY'
 import base64
 import json
+import time
 import urllib.request
 from pathlib import Path
 
@@ -260,10 +166,14 @@ request = urllib.request.Request(
     data=json.dumps(payload).encode(),
     headers={"Content-Type": "application/json"},
 )
+start = time.perf_counter()
 with urllib.request.urlopen(request, timeout=3600) as response:
-    result = json.load(response)
+    raw = response.read()
+elapsed = time.perf_counter() - start
+result = json.loads(raw)
 video = result["output"]["results"][0]["video"]["base64"]
 Path("output.mp4").write_bytes(base64.b64decode(video, validate=True))
+print(f"Backend Latency {elapsed:.3f} s")
 PY
 ```
 
@@ -289,6 +199,79 @@ Resolution and frame count are aligned to model requirements; the resulting
 duration must be between 5 and 15 seconds. The request above produces
 1344×768 video with 124 frames at 24 FPS. Other tasks, checkpoint formats,
 dtypes, and parallel layouts require separate validation.
+
+## Measure Backend Latency
+
+Discard the first request after startup. At concurrency one, repeat the same
+request at least three times per scene and report the median. Time from the
+synchronous HTTP call through the last response byte. This includes DiT,
+both decoders, MP4 encoding and transport. Prepare conditioning before timing
+and decode Base64 and write the MP4 afterwards. Disable profiling during timing.
+
+Generate a separate full-compute reference for each device count and TP/SP and VAE layout, keeping inputs and seeds fixed.
+Compare each candidate and the baseline against the same full-compute clip.
+Inspect texture, motion, tile boundaries, audio onsets and synchronization.
+Check the `Cache-DiT end` log on each rank for identical computed step indices.
+Use a fixed mask to isolate execution speed when dynamic decisions differ.
+
+## Offline W8A8 weights
+
+The Python MiniMax-H3 implementation on Ascend can load INT8 DiT weights with
+FP32 per-output-channel scales. Export the Diffusers checkpoint from the
+repository root with CPU PyTorch and safetensors:
+
+```bash
+python tools/quantize_minimax_h3.py \
+  --input-dir /path/to/MiniMax-H3 \
+  --output-dir /path/to/MiniMax-H3-W8A8 \
+  --component transformer
+```
+
+Use `--component transformer_ref` for Ref2VA, or pass both component options
+to export both transformers. The output links to the original model's
+unconverted component directories. Keep the original directory available
+while serving the exported checkpoint.
+
+Use the service command above with `--model_impl=python`,
+`--model=/path/to/MiniMax-H3-W8A8`, and the same task and parallel layout.
+The loader selects offline W8A8 from the selected transformer's
+`quant_model_description.json`. Set `--dit_online_quantization=none` when
+using an offline checkpoint. Activations are quantized per token at inference
+time and the W8A8 projections return BF16.
+
+## Laser Attention
+
+The launch command enables Laser for eligible self-attention layers with at
+least 2,048 live tokens and head dimension up to 128. For shorter sequences
+the model uses dense attention. Set `--dit_laser_attention_enabled=false`
+for Ref2VA. To evaluate FP16 video decoding separately, change only
+`--dit_minimax_h3_video_vae_fp16=true` and leave decoder partitioning off.
+
+### MindIE-SD backend
+
+Images built from this repository's A2/A3 Dockerfiles include MindIE-SD 3.3.1.
+The Python pipeline uses MindIE-SD by default when Laser is enabled; no backend
+environment override is needed.
+
+The Python launcher and offline API import the SDK before NPU initialization, so
+CANN can register its custom operators.
+If your application initializes NPUs itself, import `mindiesd` before calling
+`torch.npu.set_device` or `torch.npu.init`.
+
+The backend protects the SDK's FP16 workspace range internally. Keep the
+original model inputs and attention scale.
+
+Keep `--model_impl=python --dit_laser_attention_enabled=true`. This selects
+MindIE-SD's manual Laser implementation in BNSD layout independently of
+`MINDIE_SD_FA_TYPE`; the SDK owns short-sequence and platform dispatch.
+The original Ascend-C backend remains available. To select it, set
+`XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=ascendc` before launching xLLM or importing
+its native extension. Execution errors propagate.
+
+The MindIE-SD 3.3.1 Laser path on 910B converts V to FP16 and returns attention
+in the query dtype. Its intermediate precision differs from the original
+Ascend-C backend. Output-head and video VAE precision are separate settings; retain
+`--dit_minimax_h3_video_vae_fp16=false` for FP32 video VAE decoding.
 
 ## Ref2VA RainFusion
 
@@ -360,14 +343,14 @@ Keep `--enable_graph=false --enable_rolling_load=false`.
 Cache-DiT is approximate: skipped middle blocks use cached residuals or Taylor
 forecasts. Video/audio output quality must be evaluated separately from latency.
 
-Add `--enable_cache_dit=true --cache_dit_config=/path/to/cache_dit.json` to the
-Python service command. The JSON file contains any of the following fields;
-this example aligns with the explicit H3 comparison recipe:
+Cache-DiT is opt-in. The example enables it. Without a configuration file,
+MiniMax-H3 uses the dynamic settings below. To change individual defaults,
+pass a partial JSON file with `--cache_dit_config=/path/to/cache_dit.json`.
 
 ```json
 {
-  "Fn_compute_blocks": 2,
-  "Bn_compute_blocks": 1,
+  "Fn_compute_blocks": 1,
+  "Bn_compute_blocks": 0,
   "max_warmup_steps": 4,
   "residual_diff_threshold": 0.4,
   "max_continuous_cached_steps": 4,
@@ -376,18 +359,13 @@ this example aligns with the explicit H3 comparison recipe:
 }
 ```
 
-Without a file, defaults are Fn=1, Bn=0, warmup=4, threshold=0.24,
-continuous limit=3, TaylorSeer=false and order=1. Each request may set
-`parameters.enable_cache_dit` and partially override `parameters.cache_dit_params`
-with individual fields. Explicit `false` disables caching even when the
-service enables it; `0` and `-1` are preserved. In dynamic mode, a limit of `0` disables
-cache hits, and `-1` removes this limit. Unknown fields are rejected. Cache-DiT 1.5.1 requires Fn >= 1 and Bn >= 0 when enabled; their sum must
-not exceed the number of Transformer blocks.
-
-Set `Fn_compute_blocks=1` and `Bn_compute_blocks=0` in the example to run only the first block on hits.
-For the balanced 50-step schedule, also set `"static_step_mask": "11110000100001000001000001000000100000010000010000"`.
-The mask starts with 1 and sets one bit per step (1 computes, 0 reuses), overriding the dynamic threshold
-and consecutive hit limit. An empty string restores dynamic decisions (default). Both options can affect video and audio quality.
+Request fields in `parameters.cache_dit_params` override the service file.
+Use `Fn_compute_blocks=2` and `Bn_compute_blocks=1` for the earlier comparison
+recipe. A dynamic limit of 0 forces full computation and -1 removes the limit.
+For the optional 50-step balanced schedule set
+`"static_step_mask": "11110000100001000001000001000000100000010000010000"`.
+Each 1 refreshes the residual and each 0 reuses it. The mask overrides dynamic
+decisions. Clear it with an empty string before changing the step count.
 
 Each request starts with empty residuals, derivatives and step counters. The
 actual scheduler layouts determine the cache step count, including joint

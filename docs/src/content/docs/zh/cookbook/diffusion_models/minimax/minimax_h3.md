@@ -4,10 +4,9 @@ sidebar:
   order: 1
 ---
 
-本文介绍如何在 Ascend NPU 上使用 xLLM 部署 MiniMax-H3，并通过
-`/v1/video/generation` 接口生成带音频的视频。当前已验证 BF16 推理、
-四卡 TP2/SP2 和八卡 TP2/SP4；使用 `fl2va` 管线，不传图像条件时执行
-文生音视频（T2VA）。
+本指南使用四卡或八卡昇腾 910B2 的 Python 组图路径生成 1344×768 双声道音视频。
+将预编码的文本条件发送到 `/v1/video/generation`。使用 `fl2va` 服务时，无图像输入为
+T2VA，传首帧或首尾帧为 FL2VA。使用参考素材时请参阅 [Ref2VA RainFusion](#ref2va-rainfusion)。
 
 ## 环境准备
 
@@ -62,123 +61,54 @@ token 标签放在该张量的 `parameters.prompt_token_tags.int64_tensor_param`
 
 ## 启动服务
 
-使用已安装的 xLLM，在四张可用 NPU 上启动服务：
+选择一种布局。四卡可从 TP4/SP1 开始，八卡可从 TP2/SP4 开始。
+比较布局时固定权重、提示词特征、种子、缓存策略和视频规格。可见设备请改为实际分配的卡号。
+
+| NPUs | TP | SP | VAE |
+| ---: | ---: | ---: | ---: |
+| 4 | 4 | 1 | 4 |
+| 4 | 2 | 2 | 4 |
+| 8 | 2 | 4 | 8 |
+| 8 | 8 | 1 | 8 |
+| 8 | 4 | 2 | 8 |
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-export MODEL_PATH=/path/to/MiniMax-H3
+WORLD=4
+TP=4
+```
+
+八卡使用下列设置替换上面三项。
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+WORLD=8
+TP=2
+```
+
+在同一个终端使用前面设置的模型目录启动服务。
+
+```bash
 export OMP_NUM_THREADS=8
 export HCCL_BUFFSIZE=256
 
 xllm serve \
-  --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
-  --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
-  --text_encoder_tp_size=1 --dit_h3_task_type=fl2va \
-  --dit_laser_attention_enabled=false --dit_sparse_attention_enabled=false \
+  --nnodes="$WORLD" --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
+  --model_impl=python --dit_h3_task_type=fl2va \
+  --tp_size="$TP" --sp_size="$((WORLD / TP))" --vae_size="$WORLD" \
+  --cfg_size=1 --dp_size=1 --text_encoder_tp_size="$WORLD" \
+  --max_requests_per_batch=1 --enable_graph=false --enable_rolling_load=false \
+  --enable_shm=true --input_shm_size=16 --output_shm_size=640 \
+  --dit_laser_attention_enabled=true --dit_sparse_attention_enabled=false \
+  --dit_minimax_h3_video_vae_fp16=false --enable_cache_dit=true \
   --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000 \
   --max_body_size=2147483648 --logtostderr=true
 ```
 
-八卡时，设置 `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7`，并修改以下参数：
-
-| 配置 | `--nnodes` | `--tp_size` | `--sp_size` | `--vae_size` |
-| --- | --- | --- | --- | --- |
-| 四卡 | `4` | `2` | `2` | `4` |
-| 八卡 | `8` | `2` | `4` | `8` |
-
-`--vae_size` 设置独立于 TP/SP 的 VAE 进程组大小，不计入
-`TP * SP * CFG * DP` 的乘积；其值必须为正数，且能整除 `--nnodes`。
-上述配置将视频空间切片分配到所有 NPU 上解码，再聚合、拼接输出；
-该参数不会并行音频 VAE 解码。
-VAE 保持 FP32，每张参与的 NPU 都会加载完整的视频 VAE 权重，并保存聚合后的切片；
-启用前需为这些权重和解码中间张量留出显存。
-
-设置 `--vae_size=1` 可使用本地 VAE 解码，无需更改 TP/SP 配置。
-未触发空间切片或切片数小于 VAE 组大小时，各参与 rank 使用本地解码路径，
-不会因增加 `--vae_size` 获得切片并行收益。
-
-`--max_body_size` 为生成结果的内部传输预留空间，不能按压缩后 MP4 的大小设置。
-标准权重有 56 个注意力头、96 个视频 patch 通道和 32 个音频通道；并行配置需满足
-`heads % (TP * SP) == 0`、`video_patch_dim % TP == 0` 和
-`audio_in_channels % TP == 0`。
-
-在昇腾 910B2 上运行 Python Ref2VA 时，使用上面的四卡命令，设置
-`--model_impl=python --dit_h3_task_type=ref2va`，保留 TP2/SP2/VAE4，
-并关闭 Laser、稀疏注意力和 VAE 解码器分区。使用稠密注意力时保持 RainFusion 关闭，
-如需启用，请参阅[英文版 Ref2VA RainFusion 指南](/en/cookbook/diffusion_models/minimax/minimax_h3/#ref2va-rainfusion)。
-
-## 离线 W8A8 权重
-
-昇腾上的 Python MiniMax-H3 可以加载 INT8 DiT 权重和逐输出通道的 FP32 scale。
-在仓库根目录使用 CPU PyTorch 和 safetensors 导出 Diffusers checkpoint：
-
-```bash
-python tools/quantize_minimax_h3.py \
-  --input-dir /path/to/MiniMax-H3 \
-  --output-dir /path/to/MiniMax-H3-W8A8 \
-  --component transformer
-```
-
-Ref2VA 使用 `--component transformer_ref`。同时传入两个组件选项可一次导出
-两套 transformer。导出目录通过符号链接复用原模型的其他组件目录，部署时
-需要保留原模型目录。
-
-沿用上面的服务命令和并行配置，指定 `--model_impl=python`、
-`--model=/path/to/MiniMax-H3-W8A8` 以及对应的任务。加载器根据所选
-transformer 的 `quant_model_description.json` 启用离线 W8A8。使用离线
-checkpoint 时设置 `--dit_online_quantization=none`。推理时逐 token 动态
-量化激活，W8A8 投影输出为 BF16。
-
-## Laser Attention
-
-在 Ascend NPU 上启用 Laser 时，将上述服务启动参数改为
-`--dit_laser_attention_enabled=true`，默认值为 `false`。继续使用本文说明的
-checkpoint、文本条件、请求字段及并行配置；启用 Laser 不会运行文本编码器。
-
-Python 路径设置 `--model_impl=python --dit_laser_attention_enabled=true`。
-FL2VA 在四卡或八卡上接受满足 `TP * SP = --nnodes` 的 TP/SP 分解，要求
-CFG1、DP1 和 `--vae_size=--nnodes`，checkpoint 维度仍须满足上文的整除条件。
-Worker 从同一版本的 xllm-kernel 加载 Laser Attention。
-
-| 卡数 | `--tp_size` | `--sp_size` | `--vae_size` |
-| --- | --- | --- | --- |
-| 四卡 | `2` | `2` | `4` |
-| 四卡 | `4` | `1` | `4` |
-| 八卡 | `2` | `4` | `8` |
-| 八卡 | `4` | `2` | `8` |
-| 八卡 | `8` | `1` | `8` |
-
-TP1 在每张 NPU 上保留完整 Transformer；标准 BF16 权重本身约占 61.7 GiB，
-还需为 VAE 和激活预留 HBM。
-
-H3 对有效长度至少为 2,048、head dimension 不超过 128 的 self-attention
-选择 Laser，短序列使用现有 dense attention 算子。H3 会排除 SP padding，
-Laser 自行处理序列长度与 head dimension 的对齐；用户无需额外补齐输入或
-缩放输入数值范围。
-
-该选项提供 dense、非因果注意力，不增加外部 attention mask、dropout 或
-GQA 支持。下述模型和请求限制仍然适用。
-
-### MindIE-SD 后端
-
-使用本仓库 A2/A3 Dockerfile 构建的镜像已包含 MindIE-SD 3.3.1。
-Python 路径启用 Laser 后默认使用 MindIE-SD，无需通过环境变量指定后端。
-
-Python launcher 和离线 API 会在 NPU 初始化前导入 SDK，确保 CANN 注册其自定义算子。
-如果应用自行初始化 NPU，请先导入 `mindiesd`，再调用 `torch.npu.set_device`
-或 `torch.npu.init`。
-
-该后端在内部处理 SDK 的 FP16 工作区范围保护，用户保持原始模型输入和 attention scale。
-
-保持 `--model_impl=python --dit_laser_attention_enabled=true`。该设置通过 SDK
-的 manual 模式选择 BNSD 布局的 Laser，不受 `MINDIE_SD_FA_TYPE` 影响；
-短序列和硬件平台的分派由 SDK 处理。原 Ascend-C 后端仍可选，
-在启动 xLLM 或导入其 native extension 前设置
-`XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=ascendc` 即可选择；执行错误直接向上传递。
-
-MindIE-SD 3.3.1 在 910B 上的 Laser 路径将 V 转为 FP16，attention 输出保持
-query 的 dtype，中间精度与原 Ascend-C 后端不同。输出头和视频 VAE 的精度独立设置；
-需要 FP32 视频 VAE 解码时保持 `--dit_minimax_h3_video_vae_fp16=false`。
+在另一终端执行 `curl -fsS http://127.0.0.1:8000/health`，成功后再发送请求。
+Python 服务使用常驻权重，全卡分摊视频 VAE 分块，音频在主 rank 解码。
+为各 rank 的未压缩输出预留共享内存。要生成 Dense 参照，请在请求中设置
+`parameters.enable_cache_dit=false`。
 
 ## 生成音视频
 
@@ -189,6 +119,7 @@ query 的 dtype，中间精度与原 Ascend-C 后端不同。输出头和视频 
 python - <<'PY'
 import base64
 import json
+import time
 import urllib.request
 from pathlib import Path
 
@@ -226,10 +157,14 @@ request = urllib.request.Request(
     data=json.dumps(payload).encode(),
     headers={"Content-Type": "application/json"},
 )
+start = time.perf_counter()
 with urllib.request.urlopen(request, timeout=3600) as response:
-    result = json.load(response)
+    raw = response.read()
+elapsed = time.perf_counter() - start
+result = json.loads(raw)
 video = result["output"]["results"][0]["video"]["base64"]
 Path("output.mp4").write_bytes(base64.b64decode(video, validate=True))
+print(f"Backend Latency {elapsed:.3f} s")
 PY
 ```
 
@@ -252,6 +187,83 @@ ffprobe -v error -show_entries \
 对齐，对齐后时长需在 5～15 秒之间；上述请求生成 1344×768、124 帧、24 FPS 的音视频。
 其他任务、权重格式、精度和并行布局需单独验证。
 
+## 测量 Backend Latency
+
+排除启动后的首次预热。验收时并发设为 1，每个场景至少重复三次，报告中位数。
+从调用同步 HTTP 接口计时到读完响应最后一个字节，包含 DiT、音视频解码、MP4 编码及传输。
+预先准备文本条件，停止计时后再解码 Base64 和写盘。正式计时关闭 profiler。
+
+每种卡数和 TP/SP、VAE 布局分别生成 Dense 对照，固定输入和种子。
+将基线和候选分别与同一份 Dense 成片比较，检查纹理、运动、拼接边缘、声音起始和音画同步。
+核对各 rank 的 `Cache-DiT end` 日志，确认完整步索引一致。
+若动态策略的完整步不同，可固定掩码单独比较执行耗时。
+
+## 离线 W8A8 权重
+
+昇腾上的 Python MiniMax-H3 可以加载 INT8 DiT 权重和逐输出通道的 FP32 scale。
+在仓库根目录使用 CPU PyTorch 和 safetensors 导出 Diffusers checkpoint：
+
+```bash
+python tools/quantize_minimax_h3.py \
+  --input-dir /path/to/MiniMax-H3 \
+  --output-dir /path/to/MiniMax-H3-W8A8 \
+  --component transformer
+```
+
+Ref2VA 使用 `--component transformer_ref`。同时传入两个组件选项可一次导出
+两套 transformer。导出目录通过符号链接复用原模型的其他组件目录，部署时
+需要保留原模型目录。
+
+沿用上面的服务命令和并行配置，指定 `--model_impl=python`、
+`--model=/path/to/MiniMax-H3-W8A8` 以及对应的任务。加载器根据所选
+transformer 的 `quant_model_description.json` 启用离线 W8A8。使用离线
+checkpoint 时设置 `--dit_online_quantization=none`。推理时逐 token 动态
+量化激活，W8A8 投影输出为 BF16。
+
+## Laser Attention
+
+启动命令为有效 token 数至少 2,048、头维度不超过 128 的自注意力启用 Laser。
+短序列使用常规稠密注意力。Ref2VA 设置 `--dit_laser_attention_enabled=false`。
+单独评估 FP16 视频解码时，仅将 `--dit_minimax_h3_video_vae_fp16` 设为 `true`，保持解码器分区关闭。
+
+### MindIE-SD 后端
+
+使用本仓库 A2/A3 Dockerfile 构建的镜像已包含 MindIE-SD 3.3.1。
+Python 路径启用 Laser 后默认使用 MindIE-SD，无需通过环境变量指定后端。
+
+Python launcher 和离线 API 会在 NPU 初始化前导入 SDK，确保 CANN 注册其自定义算子。
+如果应用自行初始化 NPU，请先导入 `mindiesd`，再调用 `torch.npu.set_device`
+或 `torch.npu.init`。
+
+该后端在内部处理 SDK 的 FP16 工作区范围保护，用户保持原始模型输入和 attention scale。
+
+保持 `--model_impl=python --dit_laser_attention_enabled=true`。该设置通过 SDK
+的 manual 模式选择 BNSD 布局的 Laser，不受 `MINDIE_SD_FA_TYPE` 影响；
+短序列和硬件平台的分派由 SDK 处理。原 Ascend-C 后端仍可选，
+在启动 xLLM 或导入其 native extension 前设置
+`XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=ascendc` 即可选择；执行错误直接向上传递。
+
+MindIE-SD 3.3.1 在 910B 上的 Laser 路径将 V 转为 FP16，attention 输出保持
+query 的 dtype，中间精度与原 Ascend-C 后端不同。输出头和视频 VAE 的精度独立设置；
+需要 FP32 视频 VAE 解码时保持 `--dit_minimax_h3_video_vae_fp16=false`。
+
+## Ref2VA RainFusion
+
+在 910B2 上使用 `transformer_ref` 和配套的 Ref2VA 编码器。四卡使用 TP2/SP2，
+八卡使用 TP2/SP4、TP4/SP2 或 TP8/SP1。保持 VAE 全卡并行。安装同一 Python 环境的
+torch_npu 与 TileLang，确保 PATH 包含 bisheng。修改启动参数如下。
+
+```bash
+--dit_h3_task_type=ref2va --dit_minimax_h3_rainfusion_enabled=true \
+--dit_laser_attention_enabled=false --dit_sparse_attention_enabled=false \
+--dit_minimax_h3_vae_decoder_partition=false
+```
+
+按编码时的顺序向 `input.media_sources` 传入最多九张图像、一个视频和一个独立音频。
+每项填写 `type=base64`、`modality`（image、video 或 audio）和 `base64`。
+图像和视频宽高比须在 1:4 到 4:1 之间。50 步请求在满足形状要求时于零基步
+[8, 36) 使用稀疏注意力。查看 `MINIMAX_H3_RF_ADMISSION` 确认实际路径。
+
 ## Python eager Cache-DiT
 
 TP 大于 1 且关闭 Cache-DiT 时，权重驻留的 Python eager 路径先计算各层本地 AdaLN 投影，
@@ -267,14 +279,13 @@ TP2/SP8/VAE16。A2/A3 Docker 镜像构建时安装此依赖，版本由 `CACHE_D
 Cache-DiT 是近似计算：命中时使用缓存残差或 Taylor 外推替代中间 blocks。
 音视频质量需要独立评估。
 
-在 Python 服务启动命令中增加
-`--enable_cache_dit=true --cache_dit_config=/path/to/cache_dit.json`。
-JSON 文件接受以下七个字段，示例使用 H3 显式对照配置：
+Cache-DiT 需要显式开启。本文启动命令已开启。未提供配置文件时，MiniMax-H3 使用以下动态参数。
+要覆盖部分默认值，使用 `--cache_dit_config=/path/to/cache_dit.json`。
 
 ```json
 {
-  "Fn_compute_blocks": 2,
-  "Bn_compute_blocks": 1,
+  "Fn_compute_blocks": 1,
+  "Bn_compute_blocks": 0,
   "max_warmup_steps": 4,
   "residual_diff_threshold": 0.4,
   "max_continuous_cached_steps": 4,
@@ -283,17 +294,12 @@ JSON 文件接受以下七个字段，示例使用 H3 显式对照配置：
 }
 ```
 
-未提供文件时默认值为 Fn=1、Bn=0、warmup=4、threshold=0.24、连续命中上限=3、
-TaylorSeer=false、order=1。每次请求可通过 `parameters.enable_cache_dit` 开关，
-并使用 `parameters.cache_dit_params` 中显式出现的字段覆盖服务配置。
-显式 `false` 会关闭服务默认开启的缓存，`0` 和 `-1` 原样保留。
-动态模式下，连续命中上限 `0` 禁止缓存命中，`-1` 不限制；未知字段会报错。
-Cache-DiT 1.5.1 开启时要求 Fn >= 1、Bn >= 0，且和不能超过 Transformer 的 block 数量。
-
-在上述示例中设 `Fn_compute_blocks=1`、`Bn_compute_blocks=0`，命中时只执行首层。
-50 步均衡方案还需设置 `"static_step_mask": "11110000100001000001000001000000100000010000010000"`。
-掩码以 1 开头，每步一位，1 全算、0 复用，取代动态阈值和连续命中上限。默认空串使用动态策略。
-两种方案都可能影响画面和音频质量。
+请求中的 `parameters.cache_dit_params` 优先于服务配置文件。
+要复现早期对照方案，设 `Fn_compute_blocks=2` 和 `Bn_compute_blocks=1`。
+动态连续命中上限为 0 时每步完整计算，−1 表示不限制。
+50 步均衡方案可选用
+`"static_step_mask": "11110000100001000001000001000000100000010000010000"`。
+1 表示完整计算，0 表示复用。静态掩码覆盖动态判断。改变步数前用空字符串清除掩码。
 
 每个请求从空的残差、导数和步计数开始。缓存步数取实际 scheduler 布局数量，
 一个视频/音频双 timestep 布局仍只算一步。各 rank 日志记录有效配置、全算步与命中步、
